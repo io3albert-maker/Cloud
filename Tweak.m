@@ -25,6 +25,21 @@ struct cu_block_layout {
     struct cu_block_descriptor_1 *descriptor;
 };
 
+static NSMutableArray<NSString *> *gLogs = nil;
+static BOOL gMenuLaunched = NO;
+static BOOL gHooksInstalled = NO;
+
+static void cu_log(NSString *msg) {
+    if (!msg) return;
+    @synchronized([NSObject class]) {
+        if (!gLogs) gLogs = [NSMutableArray array];
+        if (gLogs.count < 120) {
+            [gLogs addObject:msg];
+        }
+    }
+    NSLog(@"[CloudUnlocker] %@", msg);
+}
+
 static const char *cu_getBlockSignature(id blockObj) {
     if (!blockObj) return NULL;
     struct cu_block_layout *layout = (__bridge struct cu_block_layout *)blockObj;
@@ -39,10 +54,8 @@ static const char *cu_getBlockSignature(id blockObj) {
     return *(const char **)desc;
 }
 
-static BOOL gMenuLaunched = NO;
-static BOOL gHooksInstalled = NO;
-
-static void cu_invokeMenuSafely(id menuBlock) {
+static void cu_invokeMenuSafely(id menuBlock, const char *fromMethod) {
+    cu_log([NSString stringWithFormat:@"Intercepted %s (menu=%@)", fromMethod, menuBlock ? @"YES" : @"NO"]);
     if (!menuBlock) return;
     @synchronized([NSObject class]) {
         if (gMenuLaunched) return;
@@ -53,6 +66,7 @@ static void cu_invokeMenuSafely(id menuBlock) {
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
             const char *sig = cu_getBlockSignature(menuCopy);
+            cu_log([NSString stringWithFormat:@"Menu block sig: %s", sig ? sig : "(null)"]);
             if (!sig) {
                 ((void (^)(void))menuCopy)();
                 return;
@@ -99,39 +113,40 @@ static void cu_invokeMenuSafely(id menuBlock) {
             } else {
                 ((void (^)(void))menuCopy)();
             }
+            cu_log(@"Menu block invoked successfully");
         } @catch (NSException *e) {
-            NSLog(@"[CloudUnlocker] menu exception: %@", e);
+            cu_log([NSString stringWithFormat:@"Menu exception: %@", e]);
         }
     });
 }
 
-// --- هوک‌های دقیق کلاس QEWAL56fyQbar2 ---
+// --- هوک‌های QEWAL56fyQbar2 ---
 
 static void hook_entry4(id self, SEL _cmd, id a1, id a2, id a3, id menu) {
-    cu_invokeMenuSafely(menu);
+    cu_invokeMenuSafely(menu, sel_getName(_cmd));
 }
 
 static void hook_ui6(id self, SEL _cmd, id a1, id a2, id a3, id a4, id menu, id msg) {
-    cu_invokeMenuSafely(menu);
+    cu_invokeMenuSafely(menu, sel_getName(_cmd));
 }
 
 static void hook_flow6(id self, SEL _cmd, id a1, id a2, id a3, id a4, id a5, id menu) {
-    cu_invokeMenuSafely(menu);
+    cu_invokeMenuSafely(menu, sel_getName(_cmd));
 }
 
 static void hook_retry7(id self, SEL _cmd, id a1, unsigned long long attempt, unsigned long long gen, id ver, id name, id scheme, id menu) {
-    cu_invokeMenuSafely(menu);
+    cu_invokeMenuSafely(menu, sel_getName(_cmd));
 }
 
 static void hook_heartbeat(id self, SEL _cmd, id a1, unsigned long long c, unsigned long long q, unsigned long long g, id name, id ver, double delay) {
-    // مسدود کردن چک دوره‌ای سرور در پس‌زمینه
+    cu_log(@"Blocked heartbeat");
 }
 
 static void hook_noop4(id self, SEL _cmd, id a1, id a2, id a3, unsigned long long a4) {
-    // جلوگیری از اخطار یا بستن سشن
+    cu_log(@"Blocked qtVPjuVWv4PgYk");
 }
 
-// --- هوک‌های تایمر انقضای منو در کلاس sub_107F ---
+// --- هوک تایمر انقضا در sub_107F ---
 
 static void cu_setLifetimeText(id self) {
     SEL setSel = NSSelectorFromString(@"setFormattedTimeString:");
@@ -140,44 +155,55 @@ static void cu_setLifetimeText(id self) {
     }
 }
 
-static void hook_stc(id self, SEL _cmd) {
-    cu_setLifetimeText(self);
+static void hook_stc(id self, SEL _cmd) { cu_setLifetimeText(self); }
+static void hook_uc(id self, SEL _cmd) { cu_setLifetimeText(self); }
+static NSString *hook_ftfs(id self, SEL _cmd, long long sec) { return @"Lifetime"; }
+static NSString *hook_formattedTime(id self, SEL _cmd) { return @"Lifetime"; }
+
+// --- ردیابی خطای احتمالی در Od81ypTY3etrUW و BJ1Ny4XGqnjOvE ---
+
+typedef id (*ErrorDescIMP)(id, SEL, NSInteger, id);
+static ErrorDescIMP gOrigErrorDesc = NULL;
+
+static id hook_errorDesc(id self, SEL _cmd, NSInteger code, id desc) {
+    cu_log([NSString stringWithFormat:@"Od81 error:%ld desc:%@", (long)code, desc]);
+    NSArray<NSString *> *syms = [NSThread callStackSymbols];
+    NSUInteger limit = syms.count < 6 ? syms.count : 6;
+    for (NSUInteger i = 0; i < limit; i++) {
+        cu_log([NSString stringWithFormat:@"  #%lu %@", (unsigned long)i, syms[i]]);
+    }
+    return gOrigErrorDesc ? gOrigErrorDesc(self, _cmd, code, desc) : nil;
 }
 
-static void hook_uc(id self, SEL _cmd) {
-    cu_setLifetimeText(self);
+typedef id (*NoticeInitIMP)(id, SEL, id, id, id, id);
+static NoticeInitIMP gOrigNoticeInit = NULL;
+
+static id hook_noticeInit(id self, SEL _cmd, id title, id msg, id btn, id comp) {
+    cu_log([NSString stringWithFormat:@"NoticeVC title=%@ msg=%@ btn=%@", title, msg, btn]);
+    return gOrigNoticeInit ? gOrigNoticeInit(self, _cmd, title, msg, btn, comp) : self;
 }
 
-static NSString *hook_ftfs(id self, SEL _cmd, long long sec) {
-    return @"Lifetime";
-}
-
-static NSString *hook_formattedTime(id self, SEL _cmd) {
-    return @"Lifetime";
-}
-
-// --- ابزار نصب هوک ---
+// --- نصب هوک ---
 
 static void replaceClassMethod(Class cls, NSString *selName, IMP newImp) {
     Method m = class_getClassMethod(cls, NSSelectorFromString(selName));
-    if (m) {
-        method_setImplementation(m, newImp);
-    }
+    if (m) method_setImplementation(m, newImp);
 }
 
 static void replaceInstanceMethod(Class cls, NSString *selName, IMP newImp) {
     Method m = class_getInstanceMethod(cls, NSSelectorFromString(selName));
-    if (m) {
-        method_setImplementation(m, newImp);
-    }
+    if (m) method_setImplementation(m, newImp);
 }
 
-static void installCloudHooks(void) {
+static void installCloudHooks(const char *stage) {
     @synchronized([NSObject class]) {
         if (gHooksInstalled) return;
 
         Class authCls = NSClassFromString(@"QEWAL56fyQbar2");
-        if (!authCls) return;
+        if (!authCls) {
+            cu_log([NSString stringWithFormat:@"Stage %s: QEWAL56fyQbar2 not loaded yet", stage]);
+            return;
+        }
 
         replaceClassMethod(authCls, @"dPRUdVYxq8kyGC:name:scheme:menu:", (IMP)hook_entry4);
         replaceClassMethod(authCls, @"xiIv0Vk24VHm5z:name:scheme:menu:", (IMP)hook_entry4);
@@ -197,8 +223,26 @@ static void installCloudHooks(void) {
             replaceInstanceMethod(menuCls, @"formattedTimeString", (IMP)hook_formattedTime);
         }
 
+        Class netCls = NSClassFromString(@"Od81ypTY3etrUW");
+        if (netCls) {
+            Method em = class_getInstanceMethod(netCls, NSSelectorFromString(@"error:description:"));
+            if (em) {
+                gOrigErrorDesc = (ErrorDescIMP)method_getImplementation(em);
+                method_setImplementation(em, (IMP)hook_errorDesc);
+            }
+        }
+
+        Class noticeCls = NSClassFromString(@"BJ1Ny4XGqnjOvE");
+        if (noticeCls) {
+            Method nm = class_getInstanceMethod(noticeCls, NSSelectorFromString(@"initDfqtQDUNCMZA:message:en1LxLVyFHOQnt:completion:"));
+            if (nm) {
+                gOrigNoticeInit = (NoticeInitIMP)method_getImplementation(nm);
+                method_setImplementation(nm, (IMP)hook_noticeInit);
+            }
+        }
+
         gHooksInstalled = YES;
-        NSLog(@"[CloudUnlocker] Hooks installed on QEWAL56fyQbar2 & sub_107F");
+        cu_log([NSString stringWithFormat:@"Hooks installed at stage: %s", stage]);
     }
 }
 
@@ -206,23 +250,109 @@ static void onImageAdded(const struct mach_header *mh, intptr_t vmaddr_slide) {
     if (gHooksInstalled) return;
     Dl_info info;
     if (dladdr(mh, &info) && info.dli_fname && strstr(info.dli_fname, "/Cloud.framework/") != NULL) {
-        installCloudHooks();
+        installCloudHooks("dyld_add_image");
     }
 }
 
+// --- ابزار کمکی کپی گزارش در صورت باز نشدن منو ---
+
+static void cu_collectViewText(UIView *v, int depth, NSMutableString *outStr) {
+    if (!v || depth > 8) return;
+    if ([v isKindOfClass:[UILabel class]]) {
+        NSString *t = ((UILabel *)v).text;
+        if (t.length > 0) [outStr appendFormat:@"  Label(%s): %@\n", object_getClassName(v), t];
+    } else if ([v isKindOfClass:[UIButton class]]) {
+        NSString *t = [(UIButton *)v currentTitle];
+        if (t.length > 0) [outStr appendFormat:@"  Button(%s): %@\n", object_getClassName(v), t];
+    }
+    for (UIView *sub in v.subviews) {
+        cu_collectViewText(sub, depth + 1, outStr);
+    }
+}
+
+static NSString *cu_buildTraceReport(void) {
+    NSMutableString *rep = [NSMutableString stringWithString:@"=== CU TRACE ===\n"];
+    @synchronized([NSObject class]) {
+        [rep appendFormat:@"hooks=%d menuLaunched=%d\n", gHooksInstalled, gMenuLaunched];
+        for (NSString *line in gLogs) {
+            [rep appendFormat:@"%@\n", line];
+        }
+    }
+    [rep appendString:@"=== WINDOWS ===\n"];
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (w.hidden) continue;
+                UIViewController *vc = w.rootViewController;
+                while (vc.presentedViewController) vc = vc.presentedViewController;
+                [rep appendFormat:@"Window(%s) lvl=%.0f topVC=%s\n",
+                    object_getClassName(w), w.windowLevel, vc ? object_getClassName(vc) : "nil"];
+                cu_collectViewText(w, 0, rep);
+            }
+        }
+    }
+    return rep;
+}
+
+@interface CUTraceHelper : NSObject
+- (void)copyTapped:(UIButton *)sender;
+@end
+
+@implementation CUTraceHelper
+- (void)copyTapped:(UIButton *)sender {
+    [UIPasteboard generalPasteboard].string = cu_buildTraceReport();
+    [sender setTitle:@"Copied!" forState:UIControlStateNormal];
+}
+@end
+
+static CUTraceHelper *gTraceHelper = nil;
+
+static void cu_showCornerButtonIfNeeded(void) {
+    if (gMenuLaunched) return;
+    [UIPasteboard generalPasteboard].string = cu_buildTraceReport();
+
+    UIWindow *topWin = nil;
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (!w.hidden && (!topWin || w.windowLevel >= topWin.windowLevel)) {
+                    topWin = w;
+                }
+            }
+        }
+    }
+    if (!topWin) return;
+
+    gTraceHelper = [[CUTraceHelper alloc] init];
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+    btn.frame = CGRectMake(topWin.bounds.size.width - 115, 44, 100, 32);
+    btn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleBottomMargin;
+    btn.backgroundColor = [UIColor colorWithWhite:0.15 alpha:0.85];
+    btn.layer.cornerRadius = 8;
+    [btn setTitle:@"Copy Log" forState:UIControlStateNormal];
+    [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    btn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    [btn addTarget:gTraceHelper action:@selector(copyTapped:) forControlEvents:UIControlEventTouchUpInside];
+    [topWin addSubview:btn];
+}
+
+// اجرای هوک در زودترین لحظه ممکن (+load)
+@interface CUEarlyLoader : NSObject
+@end
+
+@implementation CUEarlyLoader
++ (void)load {
+    @autoreleasepool {
+        _dyld_register_func_for_add_image(onImageAdded);
+        installCloudHooks("+load");
+    }
+}
+@end
+
 __attribute__((constructor))
 static void cu_init(void) {
-    _dyld_register_func_for_add_image(onImageAdded);
-    installCloudHooks();
-
-    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
-                                                      object:nil
-                                                       queue:[NSOperationQueue mainQueue]
-                                                  usingBlock:^(NSNotification *note) {
-        installCloudHooks();
-    }];
-
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        installCloudHooks();
+    installCloudHooks("constructor");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        cu_showCornerButtonIfNeeded();
     });
 }
