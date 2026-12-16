@@ -1,7 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
-#import <mach-o/dyld.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -31,19 +30,21 @@ static UIViewController *findTopViewController(void) {
     return vc;
 }
 
-static BOOL isSystemPath(const char *path) {
-    if (!path) return YES;
-    return (strncmp(path, "/System/", 8) == 0 ||
-            strncmp(path, "/usr/lib/", 9) == 0 ||
-            strncmp(path, "/Developer/", 11) == 0);
+static BOOL isRealCloudImage(const char *img) {
+    if (!img) return NO;
+    return (strstr(img, "/Cloud.framework/") != NULL);
 }
 
-static BOOL isCloudImage(const char *img) {
-    if (isSystemPath(img)) return NO;
-    if (strstr(img, "Cloud.framework") != NULL) return YES;
-    const char *slash = strrchr(img, '/');
-    const char *leaf = slash ? (slash + 1) : img;
-    return (strcmp(leaf, "Cloud") == 0);
+static void dumpIvars(Class cls, NSMutableString *outStr) {
+    unsigned int count = 0;
+    Ivar *ivars = class_copyIvarList(cls, &count);
+    if (!ivars) return;
+    for (unsigned int i = 0; i < count; i++) {
+        const char *name = ivar_getName(ivars[i]);
+        const char *type = ivar_getTypeEncoding(ivars[i]);
+        [outStr appendFormat:@"  ivar %s : %s\n", name ? name : "?", type ? type : "?"];
+    }
+    free(ivars);
 }
 
 static void dumpMethods(Class cls, BOOL isClassMethod, NSMutableString *outStr) {
@@ -62,65 +63,48 @@ static void dumpMethods(Class cls, BOOL isClassMethod, NSMutableString *outStr) 
     free(methods);
 }
 
-static NSString *collectCloudDump(void) {
+static NSString *collectRealCloudDump(void) {
     NSMutableString *report = [NSMutableString string];
-    SEL targetSel = NSSelectorFromString(@"jUgpZcHZQuo06F:nonce:oiEDAMK8YqjOD9:wgabdW2IlT5Tci:bundle:version:gOA8R5rkPSBRSu:dyOk3SPSTM2CQ0:");
-
-    [report appendString:@"=== LOADED NON-SYSTEM IMAGES ===\n"];
-    uint32_t imgCount = _dyld_image_count();
-    for (uint32_t i = 0; i < imgCount; i++) {
-        const char *imgName = _dyld_get_image_name(i);
-        if (!isSystemPath(imgName)) {
-            const char *slash = strrchr(imgName, '/');
-            const char *leaf = slash ? (slash + 1) : imgName;
-            [report appendFormat:@"- %s\n", leaf];
-        }
-    }
-
     int numClasses = objc_getClassList(NULL, 0);
-    if (numClasses <= 0) {
-        [report appendString:@"\nNo Objective-C classes found.\n"];
-        return report;
-    }
+    if (numClasses <= 0) return @"No classes found";
 
     __unsafe_unretained Class *classes = (__unsafe_unretained Class *)malloc(sizeof(Class) * (size_t)numClasses);
-    if (!classes) return @"Memory allocation error";
+    if (!classes) return @"Memory error";
     numClasses = objc_getClassList(classes, numClasses);
 
-    BOOL foundTarget = NO;
-    [report appendString:@"\n=== CLOUD.FRAMEWORK CLASSES ===\n"];
+    int foundCount = 0;
+    [report appendString:@"=== REAL /Cloud.framework/ CLASSES ===\n"];
     for (int i = 0; i < numClasses; i++) {
         Class cls = classes[i];
         const char *img = class_getImageName(cls);
-        if (isCloudImage(img)) {
-            [report appendFormat:@"\n@class %s\n", class_getName(cls)];
-            dumpMethods(cls, YES, report);
-            dumpMethods(cls, NO, report);
-            if (class_getInstanceMethod(cls, targetSel) || class_getClassMethod(cls, targetSel)) {
-                foundTarget = YES;
-            }
-            if (report.length > 24000) {
-                [report appendString:@"\n...[truncated]...\n"];
-                break;
-            }
+        if (!isRealCloudImage(img)) continue;
+
+        const char *name = class_getName(cls);
+        if (name && (strncmp(name, "CSToast", 7) == 0 ||
+                     strcmp(name, "MetalContext") == 0 ||
+                     strcmp(name, "MetalBuffer") == 0 ||
+                     strcmp(name, "FramebufferDescriptor") == 0)) {
+            [report appendFormat:@"\n@class %s (skipped)\n", name];
+            foundCount++;
+            continue;
+        }
+
+        foundCount++;
+        Class superCls = class_getSuperclass(cls);
+        [report appendFormat:@"\n@class %s : %s\n",
+            name ? name : "?",
+            superCls ? class_getName(superCls) : "nil"];
+        dumpIvars(cls, report);
+        dumpMethods(cls, YES, report);
+        dumpMethods(cls, NO, report);
+
+        if (report.length > 80000) {
+            [report appendString:@"\n...[truncated at 80KB]...\n"];
+            break;
         }
     }
 
-    if (!foundTarget) {
-        [report appendString:@"\n=== FALLBACK TARGET SEARCH ===\n"];
-        for (int i = 0; i < numClasses; i++) {
-            Class cls = classes[i];
-            const char *img = class_getImageName(cls);
-            if (isSystemPath(img)) continue;
-            if (class_getInstanceMethod(cls, targetSel) || class_getClassMethod(cls, targetSel)) {
-                [report appendFormat:@"\n@class %s (%s)\n", class_getName(cls), img ? img : "?"];
-                dumpMethods(cls, YES, report);
-                dumpMethods(cls, NO, report);
-                break;
-            }
-        }
-    }
-
+    [report appendFormat:@"\n=== TOTAL REAL CLOUD CLASSES: %d ===\n", foundCount];
     free(classes);
     return report;
 }
@@ -136,11 +120,11 @@ static void showDumpPopup(int attempt) {
         return;
     }
 
-    NSString *dump = collectCloudDump();
+    NSString *dump = collectRealCloudDump();
     [UIPasteboard generalPasteboard].string = dump;
 
     NSString *preview = dump.length > 250 ? [dump substringToIndex:250] : dump;
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Cloud Dump Ready"
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Real Cloud Dump Ready"
                                                                    message:preview
                                                             preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"Copy" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
