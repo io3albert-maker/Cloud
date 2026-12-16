@@ -9,6 +9,13 @@
 #include <stdbool.h>
 #include <string.h>
 
+typedef struct {
+    double red;
+    double green;
+    double blue;
+    double alpha;
+} CUMTLClearColor;
+
 enum {
     CU_BLOCK_HAS_COPY_DISPOSE = (1 << 25),
     CU_BLOCK_HAS_SIGNATURE    = (1 << 30),
@@ -31,7 +38,7 @@ static BOOL gWindowHooksInstalled = NO;
 static BOOL gCloudHooksInstalled = NO;
 static BOOL gMenuLaunched = NO;
 static BOOL gManualBuilt = NO;
-static UIWindow *gLogWin = nil;
+static UIWindow *gBarWin = nil;
 static NSMutableArray<NSString *> *gLogs = nil;
 
 static void *gSharedMC = NULL;
@@ -39,6 +46,9 @@ __weak static id gOverlayInst = nil;
 __weak static id gFloatInst = nil;
 __weak static id gMenuInst = nil;
 __weak static id gDrawInst = nil;
+static CFAbsoluteTime gLastIconClickTime = 0;
+
+static void cu_toggleMenuState(BOOL forceOpen);
 
 static void cu_log(NSString *msg) {
     if (!msg) return;
@@ -61,7 +71,7 @@ static void *cu_ensureModuleControl(void *existing) {
     return gSharedMC;
 }
 
-// --- ۱. مسدودسازی دائمی پنجره سیاه SpooLib (lvl >= 2000) ---
+// --- ۱. مسدودسازی پنجره سیاه SpooLib ---
 
 typedef void (*SetLevelIMP)(id, SEL, UIWindowLevel);
 typedef void (*SetHiddenIMP)(id, SEL, BOOL);
@@ -72,19 +82,18 @@ static SetHiddenIMP gOrigSetHidden = NULL;
 static MakeKeyIMP gOrigMakeKey = NULL;
 
 static BOOL cu_isBlockerWindow(id winObj) {
-    if (!winObj || winObj == gLogWin) return NO;
+    if (!winObj || winObj == gBarWin) return NO;
     UIWindow *w = (UIWindow *)winObj;
     return (w.windowLevel >= 2000.0 && w.windowLevel < 99999.0);
 }
 
 static void hk_setLevel(id self, SEL _cmd, UIWindowLevel level) {
     if (gOrigSetLevel) gOrigSetLevel(self, _cmd, level);
-    if (self != gLogWin && level >= 2000.0 && level < 99999.0) {
+    if (self != gBarWin && level >= 2000.0 && level < 99999.0) {
         UIWindow *w = (UIWindow *)self;
         w.userInteractionEnabled = NO;
         w.alpha = 0.0;
         if (gOrigSetHidden) gOrigSetHidden(w, @selector(setHidden:), YES);
-        cu_log([NSString stringWithFormat:@"Blocked window at setWindowLevel: %.0f", level]);
     }
 }
 
@@ -105,7 +114,6 @@ static void hk_makeKeyAndVisible(id self, SEL _cmd) {
         w.userInteractionEnabled = NO;
         w.alpha = 0.0;
         if (gOrigSetHidden) gOrigSetHidden(w, @selector(setHidden:), YES);
-        cu_log(@"Blocked makeKeyAndVisible on blocker window");
         return;
     }
     if (gOrigMakeKey) gOrigMakeKey(self, _cmd);
@@ -117,28 +125,19 @@ static void installWindowGuard(void) {
         Class winCls = [UIWindow class];
 
         Method mLvl = class_getInstanceMethod(winCls, @selector(setWindowLevel:));
-        if (mLvl) {
-            gOrigSetLevel = (SetLevelIMP)method_getImplementation(mLvl);
-            method_setImplementation(mLvl, (IMP)hk_setLevel);
-        }
+        if (mLvl) { gOrigSetLevel = (SetLevelIMP)method_getImplementation(mLvl); method_setImplementation(mLvl, (IMP)hk_setLevel); }
 
         Method mHid = class_getInstanceMethod(winCls, @selector(setHidden:));
-        if (mHid) {
-            gOrigSetHidden = (SetHiddenIMP)method_getImplementation(mHid);
-            method_setImplementation(mHid, (IMP)hk_setHidden);
-        }
+        if (mHid) { gOrigSetHidden = (SetHiddenIMP)method_getImplementation(mHid); method_setImplementation(mHid, (IMP)hk_setHidden); }
 
         Method mKey = class_getInstanceMethod(winCls, @selector(makeKeyAndVisible));
-        if (mKey) {
-            gOrigMakeKey = (MakeKeyIMP)method_getImplementation(mKey);
-            method_setImplementation(mKey, (IMP)hk_makeKeyAndVisible);
-        }
+        if (mKey) { gOrigMakeKey = (MakeKeyIMP)method_getImplementation(mKey); method_setImplementation(mKey, (IMP)hk_makeKeyAndVisible); }
 
         gWindowHooksInstalled = YES;
     }
 }
 
-// --- ۲. بایپس کلاس لایسنس QEWAL56fyQbar2 (در صورت عبور از SpooLib) ---
+// --- ۲. بایپس کلاس لایسنس QEWAL56fyQbar2 ---
 
 static const char *cu_getBlockSignature(id blockObj) {
     if (!blockObj) return NULL;
@@ -197,7 +196,6 @@ static void cu_invokeMenuSafely(id menuBlock) {
             } else {
                 ((void (^)(void))menuCopy)();
             }
-            cu_log(@"QEWAL menu block invoked");
         } @catch (NSException *e) {
             cu_log([NSString stringWithFormat:@"QEWAL menu exception: %@", e]);
         }
@@ -211,7 +209,7 @@ static void hook_retry7(id self, SEL _cmd, id a1, unsigned long long att, unsign
 static void hook_heartbeat(id self, SEL _cmd, id a1, unsigned long long c, unsigned long long q, unsigned long long g, id name, id ver, double d) {}
 static void hook_noop4(id self, SEL _cmd, id a1, id a2, id a3, unsigned long long a4) {}
 
-// --- ۳. قفل تایمر انقضا و ضبط آبجکت‌های منو ---
+// --- ۳. هوک تایمر انقضا، ModuleControl و کلیک آیکون شناور ---
 
 static void cu_setLifetimeText(id self) {
     gMenuInst = self;
@@ -251,6 +249,20 @@ static void hk_drawSetMC(id self, SEL _cmd, void *mc) {
     gDrawInst = self;
     void *fixed = cu_ensureModuleControl(mc);
     if (gOrigDrawSetMC) gOrigDrawSetMC(self, _cmd, fixed);
+}
+
+typedef void (*IconClickIMP)(id, SEL);
+static IconClickIMP gOrigIconClick = NULL;
+
+static void hk_iconOnClick(id self, SEL _cmd) {
+    gLastIconClickTime = CFAbsoluteTimeGetCurrent();
+    uint8_t before = gSharedMC ? *(uint8_t *)gSharedMC : 0;
+    if (gOrigIconClick) gOrigIconClick(self, _cmd);
+    uint8_t after = gSharedMC ? *(uint8_t *)gSharedMC : 0;
+    if (gSharedMC && before == after) {
+        *(uint8_t *)gSharedMC = (before == 0) ? 1 : 0;
+    }
+    cu_toggleMenuState(NO);
 }
 
 static void replaceClassMethod(Class cls, NSString *selName, IMP newImp) {
@@ -297,23 +309,31 @@ static void installCloudHooks(void) {
             hookSetMC(menuCls, &gOrigMenuSetMC, (IMP)hk_menuSetMC);
         }
 
+        Class floatCls = NSClassFromString(@"FloatView");
+        if (floatCls) {
+            Method mClick = class_getInstanceMethod(floatCls, NSSelectorFromString(@"iconOnClick"));
+            if (mClick) {
+                gOrigIconClick = (IconClickIMP)method_getImplementation(mClick);
+                method_setImplementation(mClick, (IMP)hk_iconOnClick);
+            }
+            hookSetMC(floatCls, &gOrigFloatSetMC, (IMP)hk_floatSetMC);
+        }
+
         hookSetMC(NSClassFromString(@"sub_1A42"), &gOrigDrawSetMC, (IMP)hk_drawSetMC);
         hookSetMC(NSClassFromString(@"OverlayView"), &gOrigOverlaySetMC, (IMP)hk_overlaySetMC);
-        hookSetMC(NSClassFromString(@"FloatView"), &gOrigFloatSetMC, (IMP)hk_floatSetMC);
 
         gCloudHooksInstalled = YES;
-        cu_log(@"Cloud hooks installed");
     }
 }
 
-// --- ۴. ساخت مستقیم OverlayView + FloatView روی پنجره بازی ---
+// --- ۴. پیکربندی کامل Metal روی OverlayView و نمایش روی لایه اصلی بازی ---
 
-static UIWindow *cu_findGameWindow(void) {
+static UIView *cu_findGameRootView(void) {
     UIWindow *best = nil;
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
         if ([scene isKindOfClass:[UIWindowScene class]]) {
             for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-                if (w == gLogWin) continue;
+                if (w == gBarWin) continue;
                 if (w.windowLevel >= 2000.0) {
                     w.userInteractionEnabled = NO;
                     w.alpha = 0.0;
@@ -326,42 +346,126 @@ static UIWindow *cu_findGameWindow(void) {
             }
         }
     }
-    return best;
+    if (!best) return nil;
+    return best.rootViewController.view ? best.rootViewController.view : best;
 }
 
-static void cu_scanExistingViews(UIView *v, int depth) {
-    if (!v || depth > 8) return;
-    const char *cname = object_getClassName(v);
-    if (strcmp(cname, "OverlayView") == 0) gOverlayInst = v;
-    if (strcmp(cname, "FloatView") == 0) gFloatInst = v;
-    for (UIView *sub in v.subviews) {
-        cu_scanExistingViews(sub, depth + 1);
+static void cu_configureOverlayMetal(id ov) {
+    if (!ov) return;
+    typedef id (*MTLCreateFn)(void);
+    MTLCreateFn mtlCreate = (MTLCreateFn)dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
+    id mtlDev = mtlCreate ? mtlCreate() : nil;
+
+    SEL devSel = NSSelectorFromString(@"device");
+    SEL setDevSel = NSSelectorFromString(@"setDevice:");
+    if (mtlDev && [ov respondsToSelector:devSel] && [ov respondsToSelector:setDevSel]) {
+        id curDev = ((id (*)(id, SEL))objc_msgSend)(ov, devSel);
+        if (!curDev) {
+            ((void (*)(id, SEL, id))objc_msgSend)(ov, setDevSel, mtlDev);
+        }
+    }
+
+    SEL delSel = NSSelectorFromString(@"delegate");
+    SEL setDelSel = NSSelectorFromString(@"setDelegate:");
+    if ([ov respondsToSelector:delSel] && [ov respondsToSelector:setDelSel]) {
+        id curDel = ((id (*)(id, SEL))objc_msgSend)(ov, delSel);
+        if (!curDel) {
+            ((void (*)(id, SEL, id))objc_msgSend)(ov, setDelSel, ov);
+        }
+    }
+
+    SEL fmtSel = NSSelectorFromString(@"setColorPixelFormat:");
+    if ([ov respondsToSelector:fmtSel]) {
+        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(ov, fmtSel, 80); // MTLPixelFormatBGRA8Unorm
+    }
+
+    SEL fbSel = NSSelectorFromString(@"setFramebufferOnly:");
+    if ([ov respondsToSelector:fbSel]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(ov, fbSel, NO);
+    }
+
+    SEL clrSel = NSSelectorFromString(@"setClearColor:");
+    if ([ov respondsToSelector:clrSel]) {
+        CUMTLClearColor clearCol = { 0.0, 0.0, 0.0, 0.0 };
+        ((void (*)(id, SEL, CUMTLClearColor))objc_msgSend)(ov, clrSel, clearCol);
+    }
+
+    SEL needsSel = NSSelectorFromString(@"setEnableSetNeedsDisplay:");
+    if ([ov respondsToSelector:needsSel]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(ov, needsSel, NO);
+    }
+
+    SEL pauseSel = NSSelectorFromString(@"setPaused:");
+    if ([ov respondsToSelector:pauseSel]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(ov, pauseSel, NO);
+    }
+
+    UIView *v = (UIView *)ov;
+    v.opaque = NO;
+    v.backgroundColor = [UIColor clearColor];
+}
+
+static void cu_toggleMenuState(BOOL forceOpen) {
+    UIView *rootView = cu_findGameRootView();
+    if (!rootView) return;
+
+    if (gSharedMC && forceOpen) {
+        *(uint8_t *)gSharedMC = 1;
+    }
+
+    BOOL isOpen = gSharedMC ? (*(uint8_t *)gSharedMC != 0) : YES;
+
+    if (gOverlayInst) {
+        UIView *ovView = (UIView *)gOverlayInst;
+        ovView.frame = rootView.bounds;
+        if (ovView.superview != rootView) {
+            [rootView addSubview:ovView];
+        }
+        [rootView bringSubviewToFront:ovView];
+        cu_configureOverlayMetal(gOverlayInst);
+        ovView.hidden = NO;
+
+        if (isOpen) {
+            SEL openSel = NSSelectorFromString(@"openMenu:");
+            if ([gOverlayInst respondsToSelector:openSel]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(gOverlayInst, openSel, gFloatInst);
+            }
+        }
+    }
+
+    if (gFloatInst) {
+        UIView *fvView = (UIView *)gFloatInst;
+        if (fvView.superview != rootView) {
+            [rootView addSubview:fvView];
+        }
+        [rootView bringSubviewToFront:fvView];
+        fvView.hidden = NO;
     }
 }
 
+@interface CUTapFallback : NSObject
+- (void)handleCircleTap:(UITapGestureRecognizer *)gr;
+@end
+
+@implementation CUTapFallback
+- (void)handleCircleTap:(UITapGestureRecognizer *)gr {
+    if (CFAbsoluteTimeGetCurrent() - gLastIconClickTime < 0.25) return;
+    if (gSharedMC) {
+        *(uint8_t *)gSharedMC = (*(uint8_t *)gSharedMC == 0) ? 1 : 0;
+    }
+    cu_toggleMenuState(NO);
+}
+@end
+
+static CUTapFallback *gTapFallback = nil;
+
 static void cu_spawnMenuDirectlyIfNeeded(void) {
     installCloudHooks();
-    UIWindow *gameWin = cu_findGameWindow();
-    if (!gameWin) return;
+    UIView *rootView = cu_findGameRootView();
+    if (!rootView) return;
 
-    cu_scanExistingViews(gameWin, 0);
-
-    if (gOverlayInst || gFloatInst) {
-        cu_ensureModuleControl(gSharedMC);
-        if (gOverlayInst) {
-            ((UIView *)gOverlayInst).hidden = NO;
-            SEL openSel = NSSelectorFromString(@"openMenu:");
-            if ([gOverlayInst respondsToSelector:openSel]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(gOverlayInst, openSel, nil);
-            }
-        }
-        if (gFloatInst) {
-            ((UIView *)gFloatInst).hidden = NO;
-            if (!((UIView *)gFloatInst).superview) {
-                [gameWin addSubview:(UIView *)gFloatInst];
-            }
-        }
-        cu_log(@"Activated existing Overlay/Float views");
+    if (gOverlayInst && gFloatInst) {
+        cu_toggleMenuState(NO);
         return;
     }
 
@@ -371,10 +475,7 @@ static void cu_spawnMenuDirectlyIfNeeded(void) {
     Class floatCls   = NSClassFromString(@"FloatView");
     Class menuCls    = NSClassFromString(@"sub_107F");
     Class drawCls    = NSClassFromString(@"sub_1A42");
-    if (!overlayCls || !floatCls) {
-        cu_log(@"OverlayView or FloatView class not found");
-        return;
-    }
+    if (!overlayCls || !floatCls) return;
 
     @try {
         void *mc = cu_ensureModuleControl(NULL);
@@ -392,20 +493,11 @@ static void cu_spawnMenuDirectlyIfNeeded(void) {
             ((void (*)(id, SEL, void *))objc_msgSend)(drawObj, NSSelectorFromString(@"setModuleControl:"), mc);
         }
 
-        typedef id (*MTLCreateFn)(void);
-        MTLCreateFn mtlCreate = (MTLCreateFn)dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
-        id mtlDevice = mtlCreate ? mtlCreate() : nil;
-
-        id ov = [overlayCls alloc];
-        SEL initDevSel = NSSelectorFromString(@"initWithFrame:device:");
-        if (mtlDevice && [ov respondsToSelector:initDevSel]) {
-            ov = ((id (*)(id, SEL, CGRect, id))objc_msgSend)(ov, initDevSel, gameWin.bounds, mtlDevice);
-        } else {
-            ov = [(UIView *)ov initWithFrame:gameWin.bounds];
-        }
-
+        // استفاده مستقیم از initWithFrame: تا سازنده اصلی OverlayView اجرا شود
+        id ov = [[overlayCls alloc] initWithFrame:rootView.bounds];
         if (ov) {
             gOverlayInst = ov;
+            cu_configureOverlayMetal(ov);
             ((void (*)(id, SEL, void *))objc_msgSend)(ov, NSSelectorFromString(@"setModuleControl:"), mc);
             if (menuObj && [ov respondsToSelector:NSSelectorFromString(@"setMenuWindow:")]) {
                 ((void (*)(id, SEL, id))objc_msgSend)(ov, NSSelectorFromString(@"setMenuWindow:"), menuObj);
@@ -413,11 +505,10 @@ static void cu_spawnMenuDirectlyIfNeeded(void) {
             if (drawObj && [ov respondsToSelector:NSSelectorFromString(@"setDrawWindow:")]) {
                 ((void (*)(id, SEL, id))objc_msgSend)(ov, NSSelectorFromString(@"setDrawWindow:"), drawObj);
             }
+
             UIView *ovView = (UIView *)ov;
             ovView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-            ovView.opaque = NO;
-            ovView.backgroundColor = [UIColor clearColor];
-            [gameWin addSubview:ovView];
+            [rootView addSubview:ovView];
 
             SEL openSel = NSSelectorFromString(@"openMenu:");
             if ([ov respondsToSelector:openSel]) {
@@ -439,69 +530,86 @@ static void cu_spawnMenuDirectlyIfNeeded(void) {
 
         if (fv) {
             gFloatInst = fv;
-            [gameWin addSubview:(UIView *)fv];
+            UIView *fvView = (UIView *)fv;
+            gTapFallback = [[CUTapFallback alloc] init];
+            UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:gTapFallback action:@selector(handleCircleTap:)];
+            tap.cancelsTouchesInView = NO;
+            [fvView addGestureRecognizer:tap];
+            [rootView addSubview:fvView];
         }
 
         gManualBuilt = YES;
-        cu_log([NSString stringWithFormat:@"Manual spawn done: ov=%p fv=%p menu=%p draw=%p",
-            (__bridge void *)ov, (__bridge void *)fv, (__bridge void *)menuObj, (__bridge void *)drawObj]);
+        cu_log([NSString stringWithFormat:@"Spawned on rootView=%s ov=%p fv=%p",
+            object_getClassName(rootView), (__bridge void *)ov, (__bridge void *)fv]);
     } @catch (NSException *ex) {
-        cu_log([NSString stringWithFormat:@"Manual spawn exception: %@", ex]);
+        cu_log([NSString stringWithFormat:@"Spawn exception: %@", ex]);
     }
 }
 
-// --- ۵. دکمه اضطراری بسیار کوچک برای گزارش در صورت نیاز ---
+// --- ۵. دکمه کنترل کوچک بالا سمت چپ (Menu + Log) ---
 
-static NSString *cu_dumpStatusAndSpoo(void) {
-    NSMutableString *rep = [NSMutableString stringWithString:@"=== CU STATUS ===\n"];
+static NSString *cu_buildDiag(void) {
+    NSMutableString *rep = [NSMutableString stringWithString:@"=== CU MENU DIAG ===\n"];
+    UIView *ov = (UIView *)gOverlayInst;
+    id dev = (ov && [ov respondsToSelector:NSSelectorFromString(@"device")]) ? ((id (*)(id, SEL))objc_msgSend)(ov, NSSelectorFromString(@"device")) : nil;
+    id del = (ov && [ov respondsToSelector:NSSelectorFromString(@"delegate")]) ? ((id (*)(id, SEL))objc_msgSend)(ov, NSSelectorFromString(@"delegate")) : nil;
+    [rep appendFormat:@"ov=%p frame=%@ super=%s dev=%p del=%p mc=%p mc[0]=%d\n",
+        (__bridge void *)ov,
+        ov ? NSStringFromCGRect(ov.frame) : @"nil",
+        ov.superview ? object_getClassName(ov.superview) : "nil",
+        (__bridge void *)dev, (__bridge void *)del,
+        gSharedMC, gSharedMC ? *(uint8_t *)gSharedMC : -1];
     @synchronized([NSObject class]) {
-        [rep appendFormat:@"hooks=%d manual=%d ov=%p fv=%p mc=%p\n",
-            gCloudHooksInstalled, gManualBuilt,
-            (__bridge void *)gOverlayInst, (__bridge void *)gFloatInst, gSharedMC];
         for (NSString *l in gLogs) [rep appendFormat:@"%@\n", l];
-    }
-
-    uint32_t count = _dyld_image_count();
-    for (uint32_t i = 0; i < count; i++) {
-        const char *name = _dyld_get_image_name(i);
-        if (!name || strstr(name, "/Cloud.framework/") == NULL) continue;
-        uintptr_t base = (uintptr_t)_dyld_get_image_header(i);
-        [rep appendString:@"=== SPOO ASM 0x171260..0x171310 ===\n"];
-        const uint32_t *ins = (const uint32_t *)(base + 0x171260);
-        for (int k = 0; k < 44; k++) {
-            [rep appendFormat:@"+0x%x: %08x\n", 0x171260 + k * 4, ins[k]];
-        }
-        break;
     }
     return rep;
 }
 
-@interface CUMiniLogVC : UIViewController
+@interface CUMiniBarVC : UIViewController
 @end
 
-@implementation CUMiniLogVC
+@implementation CUMiniBarVC
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor clearColor];
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-    b.frame = self.view.bounds;
-    b.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.45];
-    b.layer.cornerRadius = 6;
-    [b setTitle:@"Log" forState:UIControlStateNormal];
-    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
-    [b addTarget:self action:@selector(onTap:) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:b];
+
+    UIButton *menuBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    menuBtn.frame = CGRectMake(0, 0, 52, 24);
+    menuBtn.backgroundColor = [UIColor colorWithRed:0.15 green:0.65 blue:0.35 alpha:0.65];
+    menuBtn.layer.cornerRadius = 6;
+    [menuBtn setTitle:@"Menu" forState:UIControlStateNormal];
+    [menuBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    menuBtn.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightBold];
+    [menuBtn addTarget:self action:@selector(onMenuTap:) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:menuBtn];
+
+    UIButton *logBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    logBtn.frame = CGRectMake(56, 0, 42, 24);
+    logBtn.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.45];
+    logBtn.layer.cornerRadius = 6;
+    [logBtn setTitle:@"Log" forState:UIControlStateNormal];
+    [logBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    logBtn.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
+    [logBtn addTarget:self action:@selector(onLogTap:) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:logBtn];
 }
-- (void)onTap:(UIButton *)sender {
+
+- (void)onMenuTap:(UIButton *)sender {
     cu_spawnMenuDirectlyIfNeeded();
-    [UIPasteboard generalPasteboard].string = cu_dumpStatusAndSpoo();
+    if (gSharedMC) {
+        *(uint8_t *)gSharedMC = (*(uint8_t *)gSharedMC == 0) ? 1 : 0;
+    }
+    cu_toggleMenuState(NO);
+}
+
+- (void)onLogTap:(UIButton *)sender {
+    [UIPasteboard generalPasteboard].string = cu_buildDiag();
     [sender setTitle:@"OK" forState:UIControlStateNormal];
 }
 @end
 
-static void cu_setupMiniButton(void) {
-    if (gLogWin) return;
+static void cu_setupMiniBar(void) {
+    if (gBarWin) return;
     UIWindowScene *targetScene = nil;
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
         if ([scene isKindOfClass:[UIWindowScene class]]) {
@@ -511,12 +619,12 @@ static void cu_setupMiniButton(void) {
     }
     if (!targetScene) return;
     UIWindow *win = [[UIWindow alloc] initWithWindowScene:targetScene];
-    win.frame = CGRectMake(10, 36, 44, 22);
+    win.frame = CGRectMake(10, 36, 98, 24);
     win.windowLevel = 100000.0;
     win.backgroundColor = [UIColor clearColor];
-    win.rootViewController = [[CUMiniLogVC alloc] init];
+    win.rootViewController = [[CUMiniBarVC alloc] init];
     win.hidden = NO;
-    gLogWin = win;
+    gBarWin = win;
 }
 
 __attribute__((constructor))
@@ -527,7 +635,7 @@ static void cu_init(void) {
     double delays[] = { 1.0, 4.0, 8.0, 12.0 };
     for (int i = 0; i < 4; i++) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delays[i] * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (i == 1) cu_setupMiniButton();
+            if (i == 1) cu_setupMiniBar();
             if (i >= 2) {
                 cu_spawnMenuDirectlyIfNeeded();
             } else {
