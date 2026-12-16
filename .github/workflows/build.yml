@@ -7,20 +7,51 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install Clang and LLD
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld curl jq xz-utils
+
+      - name: Download iOS SDK
+        run: |
+          mkdir -p sdks
+          SDK_URL=$(curl -sL https://api.github.com/repos/theos/sdks/releases/latest \
+            | jq -r '.assets[]? | select(.name | test("^iPhoneOS(14|15|16|17|18|26).*\\.sdk\\.tar\\.xz$")) | .browser_download_url' \
+            | sort -V | tail -n 1) || true
+          if [ -n "$SDK_URL" ]; then
+            echo "Downloading $SDK_URL"
+            curl -fSL "$SDK_URL" -o sdk.tar.xz
+            tar -xf sdk.tar.xz -C sdks
+          else
+            git clone --depth 1 https://github.com/theos/sdks.git sdks_repo
+            cp -r sdks_repo/iPhoneOS*.sdk sdks/
+          fi
+
       - name: Compile Dylib
         run: |
-          xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc \
-            -miphoneos-version-min=14.0 \
-            -framework Foundation -framework UIKit \
+          SDK_PATH=$(find "$PWD/sdks" -maxdepth 3 -type d -name "iPhoneOS*.sdk" | sort -V | tail -n 1)
+          echo "Using SDK: $SDK_PATH"
+          clang -target arm64-apple-ios14.0 \
+            -isysroot "$SDK_PATH" \
+            -x objective-c \
+            -fobjc-arc \
+            -Wno-deprecated-declarations \
+            -dynamiclib \
+            -fuse-ld=lld \
+            -nodefaultlibs \
+            -framework Foundation \
+            -framework UIKit \
+            -framework CoreFoundation \
+            -lobjc -lSystem \
             -install_name @rpath/CloudUnlocker.dylib \
             Tweak.m -o CloudUnlocker.dylib
-          codesign -f -s - CloudUnlocker.dylib
+          file CloudUnlocker.dylib
 
       - name: Upload Dylib Artifact
         uses: actions/upload-artifact@v4
